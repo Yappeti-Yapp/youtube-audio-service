@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Always pull the latest yt-dlp (+ the YouTube challenge solver) on every build
-ARG YTDLP_CACHE_BUST=1
+ARG YTDLP_CACHE_BUST=2
 RUN python3 -m venv /opt/ytdlp \
     && /opt/ytdlp/bin/pip install --no-cache-dir -U "yt-dlp[default]"
 ENV PATH="/opt/ytdlp/bin:${PATH}"
