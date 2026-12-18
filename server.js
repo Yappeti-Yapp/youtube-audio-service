@@ -30,7 +30,7 @@ const POT_HOME = process.env.POT_HOME || '/opt/bgutil/server';
 const POT_PORT = Number(process.env.POT_PORT || 4416);
 const POT_ENABLED = process.env.POT_DISABLED !== '1';
 const SELFTEST_URL = process.env.SELFTEST_URL || 'https://www.youtube.com/watch?v=_X0mgOOSpLU';
-const SELFTEST_EVERY_MS = 30 * 60 * 1000;
+const SELFTEST_EVERY_MS = 6 * 60 * 60 * 1000;
 
 const BASE_ARGS = ['--js-runtimes', 'node', '--no-playlist', '--no-warnings'];
 
@@ -53,22 +53,12 @@ const state = {
   warp: { status: WARP_ENABLED ? 'starting' : 'disabled', detail: '', colo: '', since: null },
   pot: { status: POT_ENABLED ? 'starting' : 'disabled', detail: '' },
   ytdlp: '',
-  selftest: { at: null, results: {}, details: {} },
+  selftest: { at: null, results: {} },
   counts: {},
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// What went wrong, in yt-dlp's own words. A run that was stopped for taking too long says so
-// (it leaves no error text of its own), and the long "Command failed: ..." line is dropped.
-const short = (e) => {
-  const err = (e?.stderr || '').toString().trim();
-  const lines = err.split('\n').filter((l) => /ERROR|WARNING/.test(l));
-  const text = (lines.length ? lines.join('\n') : err).slice(-800);
-  if (e?.killed || e?.signal) return `timed out (stopped after waiting too long)${text ? ': ' + text : ''}`;
-  return (text || (e?.message || String(e || '')).toString().split('\n')[0]).trim().slice(0, 800);
-};
-// The last lines of a verbose run, for the status page (no addresses or keys in there).
-const tail = (e) => (e?.stderr || '').toString().trim().split('\n').slice(-12).join(' | ').slice(-900);
+const short = (e) => (e?.stderr || e?.message || String(e || '')).toString().trim().slice(0, 800);
 const count = (route, ok) => {
   const c = (state.counts[route] ||= { ok: 0, failed: 0, lastError: '' });
   if (ok) c.ok += 1;
@@ -180,25 +170,19 @@ async function startWarp(attempt = 1) {
 
 // --- running yt-dlp over the routes ---------------------------------------------
 
-// A tunnel route serves real requests only after the self-check has seen it work.
-// An unproven route could hang and turn a quick "try again" into a long wait.
 function routeOrder() {
-  const usable = ROUTES.filter((r) => !r.warp || (state.warp.status === 'up' && state.selftest.results[r.name] === 'ok'));
+  const usable = ROUTES.filter((r) => !r.warp || state.warp.status === 'up');
   return [...usable.filter((r) => r.name === state.preferred), ...usable.filter((r) => r.name !== state.preferred)];
 }
 
 // run(routeArgs) does one yt-dlp call and returns its result or throws.
-// budgetMs: the whole request, all routes together, never runs longer than this.
-async function overRoutes(label, run, beforeRetry = () => {}, budgetMs = 110000) {
+async function overRoutes(label, run, beforeRetry = () => {}) {
   const tried = [];
   let botMessage = '';
   let last = '';
-  const deadline = Date.now() + budgetMs;
   for (const route of routeOrder()) {
-    const left = deadline - Date.now();
-    if (left < 15000) break;
     try {
-      const result = await run(route.args, left);
+      const result = await run(route.args);
       count(route.name, true);
       if (state.preferred !== route.name) console.log(`[${label}] route "${route.name}" worked, using it first from now on`);
       state.preferred = route.name;
@@ -221,23 +205,20 @@ async function overRoutes(label, run, beforeRetry = () => {}, budgetMs = 110000)
 
 async function selfTest() {
   const results = {};
-  const details = {};
   for (const route of ROUTES) {
     if (route.warp && state.warp.status !== 'up') { results[route.name] = 'skipped (tunnel not up)'; continue; }
     try {
       await execFileAsync(
         'yt-dlp',
-        [...BASE_ARGS, ...route.args, '-v', '-f', 'bestaudio/best', '--simulate', '--print', 'id', SELFTEST_URL],
-        { timeout: 75000, maxBuffer: 10 * 1024 * 1024 }
+        [...BASE_ARGS, ...route.args, '-f', 'bestaudio/best', '--simulate', '--print', 'id', SELFTEST_URL],
+        { timeout: 60000, maxBuffer: 10 * 1024 * 1024 }
       );
       results[route.name] = 'ok';
     } catch (e) {
-      const why = short(e);
-      results[route.name] = BOT_CHECK.test(why) || BOT_CHECK.test(e?.stderr || '') ? 'refused: bot check' : `failed: ${why.slice(0, 300)}`;
-      if (!/bot check/.test(results[route.name])) details[route.name] = tail(e);
+      results[route.name] = BOT_CHECK.test(short(e)) ? 'refused: bot check' : `failed: ${short(e).slice(0, 160)}`;
     }
   }
-  state.selftest = { at: new Date().toISOString(), results, details };
+  state.selftest = { at: new Date().toISOString(), results };
   const firstOk = ROUTES.find((r) => results[r.name] === 'ok');
   if (firstOk) state.preferred = firstOk.name;
   console.log('[SelfTest]', JSON.stringify(results), '→ first route:', state.preferred);
@@ -295,11 +276,11 @@ app.post('/extract', requireSecret, async (req, res) => {
     }
     console.log(`[Extract] Processing: ${url}`);
 
-    const { result, route } = await overRoutes('Extract', (routeArgs, left) =>
+    const { result, route } = await overRoutes('Extract', (routeArgs) =>
       execFileAsync(
         'yt-dlp',
         [...BASE_ARGS, ...routeArgs, '-f', 'bestaudio/best', '--get-url', url],
-        { timeout: Math.min(60000, left), maxBuffer: 10 * 1024 * 1024 }
+        { timeout: 60000, maxBuffer: 10 * 1024 * 1024 }
       )
     );
 
@@ -344,7 +325,7 @@ app.post('/download', requireSecret, async (req, res) => {
 
     const { route } = await overRoutes(
       'Download',
-      (routeArgs, left) =>
+      (routeArgs) =>
         execFileAsync(
           'yt-dlp',
           [
@@ -355,10 +336,9 @@ app.post('/download', requireSecret, async (req, res) => {
             '-o', `${base}.%(ext)s`,
             url,
           ],
-          { timeout: Math.min(180000, left), maxBuffer: 10 * 1024 * 1024 }
+          { timeout: 180000, maxBuffer: 10 * 1024 * 1024 }
         ),
-      cleanup,
-      180000
+      cleanup
     );
 
     const mp3File = `${base}.mp3`;
