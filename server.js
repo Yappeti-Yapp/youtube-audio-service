@@ -53,12 +53,22 @@ const state = {
   warp: { status: WARP_ENABLED ? 'starting' : 'disabled', detail: '', colo: '', since: null },
   pot: { status: POT_ENABLED ? 'starting' : 'disabled', detail: '' },
   ytdlp: '',
-  selftest: { at: null, results: {} },
+  selftest: { at: null, results: {}, details: {} },
   counts: {},
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const short = (e) => (e?.stderr || e?.message || String(e || '')).toString().trim().slice(0, 800);
+// What went wrong, in yt-dlp's own words. A run that was stopped for taking too long says so
+// (it leaves no error text of its own), and the long "Command failed: ..." line is dropped.
+const short = (e) => {
+  const err = (e?.stderr || '').toString().trim();
+  const lines = err.split('\n').filter((l) => /ERROR|WARNING/.test(l));
+  const text = (lines.length ? lines.join('\n') : err).slice(-800);
+  if (e?.killed || e?.signal) return `timed out (stopped after waiting too long)${text ? ': ' + text : ''}`;
+  return (text || (e?.message || String(e || '')).toString().split('\n')[0]).trim().slice(0, 800);
+};
+// The last lines of a verbose run, for the status page (no addresses or keys in there).
+const tail = (e) => (e?.stderr || '').toString().trim().split('\n').slice(-12).join(' | ').slice(-900);
 const count = (route, ok) => {
   const c = (state.counts[route] ||= { ok: 0, failed: 0, lastError: '' });
   if (ok) c.ok += 1;
@@ -205,20 +215,23 @@ async function overRoutes(label, run, beforeRetry = () => {}) {
 
 async function selfTest() {
   const results = {};
+  const details = {};
   for (const route of ROUTES) {
     if (route.warp && state.warp.status !== 'up') { results[route.name] = 'skipped (tunnel not up)'; continue; }
     try {
       await execFileAsync(
         'yt-dlp',
-        [...BASE_ARGS, ...route.args, '-f', 'bestaudio/best', '--simulate', '--print', 'id', SELFTEST_URL],
-        { timeout: 60000, maxBuffer: 10 * 1024 * 1024 }
+        [...BASE_ARGS, ...route.args, '-v', '-f', 'bestaudio/best', '--simulate', '--print', 'id', SELFTEST_URL],
+        { timeout: 75000, maxBuffer: 10 * 1024 * 1024 }
       );
       results[route.name] = 'ok';
     } catch (e) {
-      results[route.name] = BOT_CHECK.test(short(e)) ? 'refused: bot check' : `failed: ${short(e).slice(0, 160)}`;
+      const why = short(e);
+      results[route.name] = BOT_CHECK.test(why) || BOT_CHECK.test(e?.stderr || '') ? 'refused: bot check' : `failed: ${why.slice(0, 300)}`;
+      if (!/bot check/.test(results[route.name])) details[route.name] = tail(e);
     }
   }
-  state.selftest = { at: new Date().toISOString(), results };
+  state.selftest = { at: new Date().toISOString(), results, details };
   const firstOk = ROUTES.find((r) => results[r.name] === 'ok');
   if (firstOk) state.preferred = firstOk.name;
   console.log('[SelfTest]', JSON.stringify(results), '→ first route:', state.preferred);
