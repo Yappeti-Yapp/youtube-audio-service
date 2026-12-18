@@ -30,7 +30,7 @@ const POT_HOME = process.env.POT_HOME || '/opt/bgutil/server';
 const POT_PORT = Number(process.env.POT_PORT || 4416);
 const POT_ENABLED = process.env.POT_DISABLED !== '1';
 const SELFTEST_URL = process.env.SELFTEST_URL || 'https://www.youtube.com/watch?v=_X0mgOOSpLU';
-const SELFTEST_EVERY_MS = 6 * 60 * 60 * 1000;
+const SELFTEST_EVERY_MS = 30 * 60 * 1000;
 
 const BASE_ARGS = ['--js-runtimes', 'node', '--no-playlist', '--no-warnings'];
 
@@ -180,19 +180,25 @@ async function startWarp(attempt = 1) {
 
 // --- running yt-dlp over the routes ---------------------------------------------
 
+// A tunnel route serves real requests only after the self-check has seen it work.
+// An unproven route could hang and turn a quick "try again" into a long wait.
 function routeOrder() {
-  const usable = ROUTES.filter((r) => !r.warp || state.warp.status === 'up');
+  const usable = ROUTES.filter((r) => !r.warp || (state.warp.status === 'up' && state.selftest.results[r.name] === 'ok'));
   return [...usable.filter((r) => r.name === state.preferred), ...usable.filter((r) => r.name !== state.preferred)];
 }
 
 // run(routeArgs) does one yt-dlp call and returns its result or throws.
-async function overRoutes(label, run, beforeRetry = () => {}) {
+// budgetMs: the whole request, all routes together, never runs longer than this.
+async function overRoutes(label, run, beforeRetry = () => {}, budgetMs = 110000) {
   const tried = [];
   let botMessage = '';
   let last = '';
+  const deadline = Date.now() + budgetMs;
   for (const route of routeOrder()) {
+    const left = deadline - Date.now();
+    if (left < 15000) break;
     try {
-      const result = await run(route.args);
+      const result = await run(route.args, left);
       count(route.name, true);
       if (state.preferred !== route.name) console.log(`[${label}] route "${route.name}" worked, using it first from now on`);
       state.preferred = route.name;
@@ -289,11 +295,11 @@ app.post('/extract', requireSecret, async (req, res) => {
     }
     console.log(`[Extract] Processing: ${url}`);
 
-    const { result, route } = await overRoutes('Extract', (routeArgs) =>
+    const { result, route } = await overRoutes('Extract', (routeArgs, left) =>
       execFileAsync(
         'yt-dlp',
         [...BASE_ARGS, ...routeArgs, '-f', 'bestaudio/best', '--get-url', url],
-        { timeout: 60000, maxBuffer: 10 * 1024 * 1024 }
+        { timeout: Math.min(60000, left), maxBuffer: 10 * 1024 * 1024 }
       )
     );
 
@@ -338,7 +344,7 @@ app.post('/download', requireSecret, async (req, res) => {
 
     const { route } = await overRoutes(
       'Download',
-      (routeArgs) =>
+      (routeArgs, left) =>
         execFileAsync(
           'yt-dlp',
           [
@@ -349,9 +355,10 @@ app.post('/download', requireSecret, async (req, res) => {
             '-o', `${base}.%(ext)s`,
             url,
           ],
-          { timeout: 180000, maxBuffer: 10 * 1024 * 1024 }
+          { timeout: Math.min(180000, left), maxBuffer: 10 * 1024 * 1024 }
         ),
-      cleanup
+      cleanup,
+      180000
     );
 
     const mp3File = `${base}.mp3`;
