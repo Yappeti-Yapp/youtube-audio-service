@@ -208,7 +208,13 @@ async function startWarp(attempt = 1) {
 const REST_MS = 20 * 60 * 1000;
 const restingUntil = {};
 const rest = (name) => { restingUntil[name] = Date.now() + REST_MS; };
-const wake = (name) => { delete restingUntil[name]; };
+const lastOk = {};
+const wake = (name) => { delete restingUntil[name]; lastOk[name] = Date.now(); };
+// A route that has not worked since the last self-test (every 6 h) gets only a short try: a refused or stuck
+// route then fails in seconds. A route that worked recently gets the full time to download.
+const PROVEN_MS = 7 * 60 * 60 * 1000;
+const UNPROVEN_TRY_MS = 25000;
+const tryTime = (name, left) => (lastOk[name] > Date.now() - PROVEN_MS ? left : Math.min(UNPROVEN_TRY_MS, left));
 
 function routeOrder() {
   const usable = ROUTES.filter((r) => !r.warp || state.warp.status === 'up');
@@ -230,7 +236,7 @@ async function overRoutes(label, run, beforeRetry = () => {}) {
     const left = deadline - Date.now();
     if (left < 8000) { last = last || 'ran out of time'; break; }
     try {
-      const result = await run(route.args, left);
+      const result = await run(route.args, tryTime(route.name, left));
       count(route.name, true);
       wake(route.name);
       if (state.preferred !== route.name) console.log(`[${label}] route "${route.name}" worked, using it first from now on`);
