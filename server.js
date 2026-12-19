@@ -203,20 +203,36 @@ async function startWarp(attempt = 1) {
 
 // --- running yt-dlp over the routes ---------------------------------------------
 
+// A route that just failed is skipped for a while, so a refused video fails in seconds
+// instead of waiting on every route. If every route is resting, the first one is still tried.
+const REST_MS = 20 * 60 * 1000;
+const restingUntil = {};
+const rest = (name) => { restingUntil[name] = Date.now() + REST_MS; };
+const wake = (name) => { delete restingUntil[name]; };
+
 function routeOrder() {
   const usable = ROUTES.filter((r) => !r.warp || state.warp.status === 'up');
-  return [...usable.filter((r) => r.name === state.preferred), ...usable.filter((r) => r.name !== state.preferred)];
+  const ordered = [...usable.filter((r) => r.name === state.preferred), ...usable.filter((r) => r.name !== state.preferred)];
+  const awake = ordered.filter((r) => !(restingUntil[r.name] > Date.now()));
+  return awake.length ? awake : ordered.slice(0, 1);
 }
+
+// Whole time one request may spend across all routes. Yapp's server stops waiting at 110 s.
+const BUDGET_MS = 95000;
 
 // run(routeArgs) does one yt-dlp call and returns its result or throws.
 async function overRoutes(label, run, beforeRetry = () => {}) {
   const tried = [];
   let botMessage = '';
   let last = '';
+  const deadline = Date.now() + BUDGET_MS;
   for (const route of routeOrder()) {
+    const left = deadline - Date.now();
+    if (left < 8000) { last = last || 'ran out of time'; break; }
     try {
-      const result = await run(route.args);
+      const result = await run(route.args, left);
       count(route.name, true);
+      wake(route.name);
       if (state.preferred !== route.name) console.log(`[${label}] route "${route.name}" worked, using it first from now on`);
       state.preferred = route.name;
       return { result, route: route.name, tried };
@@ -230,6 +246,7 @@ async function overRoutes(label, run, beforeRetry = () => {}) {
       if (route.name === 'signed-in') noteCookieProblem(last);
       beforeRetry();
       if (PERMANENT.test(last)) break;
+      rest(route.name);
     }
   }
   const error = new Error(botMessage || last || 'No route to YouTube is available');
@@ -258,11 +275,13 @@ async function selfTest() {
         { timeout: 75000, maxBuffer: 10 * 1024 * 1024 }
       );
       results[route.name] = 'ok';
+      wake(route.name);
       if (route.name === 'signed-in') state.cookies.status = 'loaded';
     } catch (e) {
       const why = short(e);
       results[route.name] = BOT_CHECK.test(why) || BOT_CHECK.test(e?.stderr || '') ? 'refused: bot check' : `failed: ${why.slice(0, 300)}`;
       if (route.name === 'signed-in') noteCookieProblem(`${why} ${e?.stderr || ''}`);
+      rest(route.name);
       if (!/bot check/.test(results[route.name])) details[route.name] = tail(e);
     }
   }
@@ -295,6 +314,7 @@ app.get('/health', (req, res) => {
     warp: { status: state.warp.status, exit: state.warp.colo, detail: state.warp.detail.slice(0, 200) },
     pot: { status: state.pot.status, detail: state.pot.detail.slice(0, 200) },
     selftest: state.selftest,
+    resting: Object.fromEntries(Object.entries(restingUntil).filter(([, t]) => t > Date.now()).map(([k, t]) => [k, new Date(t).toISOString()])),
     counts: state.counts,
   });
 });
@@ -325,11 +345,11 @@ app.post('/extract', requireSecret, async (req, res) => {
     }
     console.log(`[Extract] Processing: ${url}`);
 
-    const { result, route } = await overRoutes('Extract', (routeArgs) =>
+    const { result, route } = await overRoutes('Extract', (routeArgs, left) =>
       execFileAsync(
         'yt-dlp',
         [...BASE_ARGS, ...routeArgs, '-f', 'bestaudio/best', '--get-url', url],
-        { timeout: 60000, maxBuffer: 10 * 1024 * 1024 }
+        { timeout: Math.min(60000, left), maxBuffer: 10 * 1024 * 1024 }
       )
     );
 
@@ -374,7 +394,7 @@ app.post('/download', requireSecret, async (req, res) => {
 
     const { route } = await overRoutes(
       'Download',
-      (routeArgs) =>
+      (routeArgs, left) =>
         execFileAsync(
           'yt-dlp',
           [
@@ -385,7 +405,7 @@ app.post('/download', requireSecret, async (req, res) => {
             '-o', `${base}.%(ext)s`,
             url,
           ],
-          { timeout: 180000, maxBuffer: 10 * 1024 * 1024 }
+          { timeout: left, maxBuffer: 10 * 1024 * 1024 }
         ),
       cleanup
     );
