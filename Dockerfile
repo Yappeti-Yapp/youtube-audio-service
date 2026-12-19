@@ -31,7 +31,7 @@ RUN git clone --depth 1 --single-branch --branch ${BGUTIL_VERSION} \
     && cd /opt/bgutil/server && npm ci && npx tsc
 
 # Always pull the latest yt-dlp (+ the YouTube challenge solver) on every build
-ARG YTDLP_CACHE_BUST=4
+ARG YTDLP_CACHE_BUST=5
 RUN python3 -m venv /opt/ytdlp \
     && /opt/ytdlp/bin/pip install --no-cache-dir -U "yt-dlp[default]" "bgutil-ytdlp-pot-provider==${BGUTIL_VERSION}"
 ENV PATH="/opt/ytdlp/bin:${PATH}"

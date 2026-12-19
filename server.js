@@ -15,6 +15,8 @@ const SHARED_SECRET = process.env.SHARED_SECRET || '';
 //
 // YouTube refuses some server addresses with "Sign in to confirm you're not a bot".
 // Every request therefore has more than one way out:
+//   signed-in the server's own address, with the cookies of a spare YouTube account
+//             (Railway variable YTDLP_COOKIES, cookies.txt format). Tried first when set.
 //   direct    the server's own address (what this service always did)
 //   warp      through Cloudflare WARP, a free tunnel started inside this container
 //   warp-alt  the same tunnel, asking YouTube as other player apps
@@ -34,7 +36,27 @@ const SELFTEST_EVERY_MS = 6 * 60 * 60 * 1000;
 
 const BASE_ARGS = ['--js-runtimes', 'node', '--no-playlist', '--no-warnings'];
 
+// --- cookies of the spare YouTube account -----------------------------------------
+// Read once from the Railway variable and written to a private file that yt-dlp keeps up
+// to date while it runs. The cookies never appear in logs or on /health.
+const COOKIE_FILE = path.join(os.tmpdir(), 'yt-cookies.txt');
+function loadCookies() {
+  let raw = process.env.YTDLP_COOKIES || '';
+  if (!raw.trim()) return { status: 'not set', entries: 0 };
+  raw = raw.replace(/\r\n?/g, '\n');
+  if (!raw.includes('\n') && raw.includes('\\n')) raw = raw.replace(/\\n/g, '\n');   // pasted with literal \n
+  if (!raw.includes('\t') && /youtube\.com +(TRUE|FALSE) +\//.test(raw)) raw = raw.replace(/ +(?=\S)/g, '\t');
+  const lines = raw.split('\n').filter((l) => l.trim() && (!l.startsWith('#') || l.startsWith('#HttpOnly_')));
+  const yt = lines.filter((l) => /(^|\t|_)\.?youtube\.com\t/.test(l) && l.split('\t').length >= 7);
+  if (!yt.length) return { status: 'unreadable: not cookies.txt format, export it again', entries: 0 };
+  fs.writeFileSync(COOKIE_FILE, '# Netscape HTTP Cookie File\n' + lines.join('\n') + '\n', { mode: 0o600 });
+  return { status: 'loaded', entries: yt.length };
+}
+const COOKIES = loadCookies();
+console.log(`[Cookies] ${COOKIES.status}${COOKIES.entries ? ` (${COOKIES.entries} YouTube entries)` : ''}`);
+
 const ROUTES = [
+  ...(COOKIES.status === 'loaded' ? [{ name: 'signed-in', args: ['--cookies', COOKIE_FILE], warp: false }] : []),
   { name: 'direct', args: [], warp: false },
   { name: 'warp', args: ['--proxy', WARP_PROXY], warp: true },
   {
@@ -49,7 +71,8 @@ const PERMANENT = /Private video|Video unavailable|has been removed|account asso
 const BOT_CHECK = /confirm you.{1,3}re not a bot/i;
 
 const state = {
-  preferred: 'direct',
+  preferred: COOKIES.status === 'loaded' ? 'signed-in' : 'direct',
+  cookies: { status: COOKIES.status, entries: COOKIES.entries, lastProblem: '' },
   warp: { status: WARP_ENABLED ? 'starting' : 'disabled', detail: '', colo: '', since: null },
   pot: { status: POT_ENABLED ? 'starting' : 'disabled', detail: '' },
   ytdlp: '',
@@ -204,6 +227,7 @@ async function overRoutes(label, run, beforeRetry = () => {}) {
       tried.push({ route: route.name, error: last.slice(0, 200) });
       console.error(`[${label}] ❌ route "${route.name}" failed:`, last);
       if (BOT_CHECK.test(last) && !botMessage) botMessage = last;
+      if (route.name === 'signed-in') noteCookieProblem(last);
       beforeRetry();
       if (PERMANENT.test(last)) break;
     }
@@ -211,6 +235,15 @@ async function overRoutes(label, run, beforeRetry = () => {}) {
   const error = new Error(botMessage || last || 'No route to YouTube is available');
   error.tried = tried;
   throw error;
+}
+
+// YouTube still asking to sign in while the cookies are sent means they expired or the
+// spare account was signed out: say so on /health so they get exported again.
+function noteCookieProblem(msg) {
+  if (BOT_CHECK.test(msg) || /Sign in to|cookies are no longer valid|account cookies/i.test(msg)) {
+    state.cookies.status = 'rejected by YouTube: export the cookies again';
+    state.cookies.lastProblem = new Date().toISOString();
+  }
 }
 
 async function selfTest() {
@@ -225,9 +258,11 @@ async function selfTest() {
         { timeout: 75000, maxBuffer: 10 * 1024 * 1024 }
       );
       results[route.name] = 'ok';
+      if (route.name === 'signed-in') state.cookies.status = 'loaded';
     } catch (e) {
       const why = short(e);
       results[route.name] = BOT_CHECK.test(why) || BOT_CHECK.test(e?.stderr || '') ? 'refused: bot check' : `failed: ${why.slice(0, 300)}`;
+      if (route.name === 'signed-in') noteCookieProblem(`${why} ${e?.stderr || ''}`);
       if (!/bot check/.test(results[route.name])) details[route.name] = tail(e);
     }
   }
@@ -256,6 +291,7 @@ app.get('/health', (req, res) => {
     service: 'YouTube Audio Extractor',
     ytdlp: state.ytdlp,
     firstRoute: state.preferred,
+    cookies: state.cookies,
     warp: { status: state.warp.status, exit: state.warp.colo, detail: state.warp.detail.slice(0, 200) },
     pot: { status: state.pot.status, detail: state.pot.detail.slice(0, 200) },
     selftest: state.selftest,
